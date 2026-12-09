@@ -38,3 +38,7 @@ services:
       KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
     healthcheck: { test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null"], interval: 5s, retries: 30 }
+  elasticmq: # SQS-compatible
+    image: softwaremill/elasticmq-native:1.6.12
+    ports: ["59324:9324"]
+    healthcheck: { test: ["CMD-SHELL", "wget -qO- 'http://localhost:9324/?Action=ListQueues' >/dev/null"], interval: 2s, retries: 30 }

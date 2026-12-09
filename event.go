@@ -2,6 +2,7 @@ package xoutbox
 
 import (
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"maps"
@@ -85,10 +86,7 @@ func (e Event) WithMaxAttempts(n int) Event { e.MaxAttempts = n; return e }
 // NewID returns a random UUIDv7 (time-ordered, index friendly).
 func NewID() string {
 	var b [16]byte
-	ms := uint64(time.Now().UnixMilli())
-	for i := 0; i < 6; i++ {
-		b[i] = byte(ms >> (40 - 8*i))
-	}
+	binary.BigEndian.PutUint64(b[:8], uint64(time.Now().UnixMilli())<<16) // 48-bit ms timestamp in b[0:6]
 	_, _ = rand.Read(b[6:])
 	b[6] = b[6]&0x0f | 0x70
 	b[8] = b[8]&0x3f | 0x80

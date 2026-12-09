@@ -1,6 +1,11 @@
 // Package rabbitmq publishes outbox events to RabbitMQ with publisher confirms,
 // persistent delivery and automatic reconnection.
 //
+// While the broker blocks publishers (a memory or disk alarm, signalled with
+// connection.blocked), publishes fail fast with ErrBlocked and are retried with
+// the worker's backoff, instead of piling up in a socket the broker no longer
+// reads. A publish never waits past its context's deadline.
+//
 // Unroutable messages are confirmed by the broker and silently dropped; configure
 // an alternate-exchange on your exchange if that matters for you.
 package rabbitmq
@@ -9,7 +14,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/Ali127Dev/xoutbox"
 	amqp "github.com/rabbitmq/amqp091-go"
@@ -29,45 +35,71 @@ type Config struct {
 
 // Publisher implements xoutbox.BatchPublisher. Safe for concurrent use.
 type Publisher struct {
-	cfg  Config
-	mu   sync.Mutex
-	conn *amqp.Connection
-	ch   *amqp.Channel
+	cfg     Config
+	sem     chan struct{} // guards ch and dialing; acquired with a context
+	conn    atomic.Pointer[amqp.Connection]
+	ch      *amqp.Channel
+	blocked atomic.Bool
+	closed  atomic.Bool
 }
 
 var _ xoutbox.BatchPublisher = (*Publisher)(nil)
 
-// ErrNack is returned when the broker negatively acknowledges a message.
+// ErrNack is returned when the broker negatively acknowledges a message (or the
+// channel closed before confirming it). It is retried.
 var ErrNack = errors.New("rabbitmq: message nacked by broker")
+
+// ErrClosed is returned by a Publisher after Close.
+var ErrClosed = errors.New("rabbitmq: publisher closed")
+
+// ErrBlocked is returned while the broker blocks publishing connections
+// (resource alarm). It is retried.
+var ErrBlocked = errors.New("rabbitmq: connection blocked by broker (resource alarm)")
 
 // New dials the broker and opens a confirm-mode channel.
 func New(cfg Config) (*Publisher, error) {
-	p := &Publisher{cfg: cfg}
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	p := &Publisher{cfg: cfg, sem: make(chan struct{}, 1)}
+	p.sem <- struct{}{}
+	defer func() { <-p.sem }()
 	if _, err := p.channel(); err != nil {
 		return nil, err
 	}
 	return p, nil
 }
 
-// channel returns a live confirm channel, reconnecting if needed. mu must be held.
+// channel returns a live confirm channel, reconnecting if needed. sem must be held.
 func (p *Publisher) channel() (*amqp.Channel, error) {
+	if p.closed.Load() {
+		return nil, ErrClosed
+	}
 	if p.ch != nil && !p.ch.IsClosed() {
 		return p.ch, nil
 	}
-	if p.conn == nil || p.conn.IsClosed() {
+	conn := p.conn.Load()
+	if conn == nil || conn.IsClosed() {
 		var err error
 		if p.cfg.AMQP != nil {
-			p.conn, err = amqp.DialConfig(p.cfg.URL, *p.cfg.AMQP)
+			conn, err = amqp.DialConfig(p.cfg.URL, *p.cfg.AMQP)
 		} else {
-			p.conn, err = amqp.Dial(p.cfg.URL)
+			conn, err = amqp.Dial(p.cfg.URL)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("rabbitmq: dial: %w", err)
 		}
+		p.blocked.Store(false)
+		blocks := conn.NotifyBlocked(make(chan amqp.Blocking, 4))
+		go func() {
+			for b := range blocks { // closed when the connection closes
+				p.blocked.Store(b.Active)
+			}
+		}()
+		p.conn.Store(conn)
+		if p.closed.Load() { // Close raced with the dial
+			_ = conn.Close()
+			return nil, ErrClosed
+		}
 	}
-	ch, err := p.conn.Channel()
+	ch, err := conn.Channel()
 	if err != nil {
 		return nil, fmt.Errorf("rabbitmq: channel: %w", err)
 	}
@@ -84,7 +116,7 @@ func (p *Publisher) send(ctx context.Context, ch *amqp.Channel, e xoutbox.Event)
 	if err != nil {
 		return nil, err
 	}
-	meta := xoutbox.Meta(e)
+	meta := xoutbox.MessageHeaders(e)
 	headers := make(amqp.Table, len(meta))
 	for k, v := range meta {
 		headers[k] = v
@@ -111,44 +143,82 @@ func wait(ctx context.Context, dc *amqp.DeferredConfirmation) error {
 	return nil
 }
 
+// Publish publishes one message and waits for its confirm.
 func (p *Publisher) Publish(ctx context.Context, e xoutbox.Event) error {
 	return p.PublishBatch(ctx, []xoutbox.Event{e})[0]
 }
 
 // PublishBatch publishes all messages, then waits for every confirm.
 func (p *Publisher) PublishBatch(ctx context.Context, events []xoutbox.Event) []error {
-	errs := make([]error, len(events))
-	dcs := make([]*amqp.DeferredConfirmation, len(events))
-
-	p.mu.Lock()
-	ch, err := p.channel()
-	if err == nil {
-		for i, e := range events {
-			dcs[i], errs[i] = p.send(ctx, ch, e)
-		}
-	}
-	p.mu.Unlock()
-
-	for i := range events {
-		switch {
-		case err != nil:
+	fail := func(err error) []error {
+		errs := make([]error, len(events))
+		for i := range errs {
 			errs[i] = err
-		case errs[i] == nil && dcs[i] != nil:
-			errs[i] = wait(ctx, dcs[i])
+		}
+		return errs
+	}
+	if p.closed.Load() {
+		return fail(ErrClosed)
+	}
+	if p.blocked.Load() {
+		return fail(ErrBlocked)
+	}
+	select {
+	case p.sem <- struct{}{}:
+	case <-ctx.Done():
+		return fail(ctx.Err())
+	}
+
+	// amqp091 checks ctx only before writing; a write to a connection the
+	// broker stopped reading can block indefinitely. Write in the background
+	// and stop waiting at the deadline — the goroutine keeps the semaphore
+	// until the write returns (Close unblocks it by closing the connection).
+	type sent struct {
+		dcs  []*amqp.DeferredConfirmation
+		errs []error
+		err  error
+	}
+	done := make(chan sent, 1)
+	go func() {
+		defer func() { <-p.sem }()
+		r := sent{dcs: make([]*amqp.DeferredConfirmation, len(events)), errs: make([]error, len(events))}
+		ch, err := p.channel()
+		if err != nil {
+			r.err = err
+		} else {
+			for i, e := range events {
+				r.dcs[i], r.errs[i] = p.send(ctx, ch, e)
+			}
+		}
+		done <- r
+	}()
+
+	var r sent
+	select {
+	case r = <-done:
+	case <-ctx.Done():
+		return fail(ctx.Err())
+	}
+	if r.err != nil {
+		return fail(r.err)
+	}
+	for i := range events {
+		if r.errs[i] == nil && r.dcs[i] != nil {
+			r.errs[i] = wait(ctx, r.dcs[i])
 		}
 	}
-	return errs
+	return r.errs
 }
 
-// Close closes the channel and connection.
+// Close closes the connection (unblocking any write stuck on it). Later
+// publishes fail with ErrClosed instead of silently reconnecting. Close is
+// idempotent.
 func (p *Publisher) Close() error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.ch != nil {
-		_ = p.ch.Close()
+	if !p.closed.CompareAndSwap(false, true) {
+		return nil
 	}
-	if p.conn != nil {
-		return p.conn.Close()
+	if conn := p.conn.Load(); conn != nil && !conn.IsClosed() {
+		return conn.CloseDeadline(time.Now().Add(5 * time.Second))
 	}
 	return nil
 }

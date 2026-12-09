@@ -4,11 +4,12 @@ export XOUTBOX_REDIS_ADDR ?= localhost:56379
 export XOUTBOX_NATS_URL ?= nats://localhost:54222
 export XOUTBOX_RABBITMQ_URL ?= amqp://guest:guest@localhost:55672/
 export XOUTBOX_KAFKA_BROKERS ?= localhost:59092
+export XOUTBOX_SQS_ENDPOINT ?= http://localhost:59324
 
-.PHONY: test test-integration up down lint
+.PHONY: test test-integration up down lint vuln
 
 test:
-	go test -race ./...
+	go test -race -count=1 ./...
 
 up:
 	docker compose up -d --wait
@@ -20,5 +21,9 @@ test-integration: up
 	go test -race -count=1 ./...
 
 lint:
-	go vet ./...
 	test -z "$$(gofmt -l .)"
+	go vet ./...
+	golangci-lint run ./...
+
+vuln:
+	go run golang.org/x/vuln/cmd/govulncheck@latest ./...

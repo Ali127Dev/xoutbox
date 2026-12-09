@@ -32,4 +32,9 @@ func TestPublisher(t *testing.T) {
 	if n := c.XLen(ctx, "xoutbox-test").Val(); n != 3 {
 		t.Fatalf("stream length %d", n)
 	}
+	msgs := c.XRangeN(ctx, "xoutbox-test", "-", "+", 1).Val()
+	if len(msgs) != 1 || msgs[0].Values["payload"] != "a" || msgs[0].Values["type"] != "x" ||
+		msgs[0].Values["headers"] != `{"h":"v"}` || msgs[0].Values["id"] == "" {
+		t.Fatalf("stream entry %+v", msgs)
+	}
 }

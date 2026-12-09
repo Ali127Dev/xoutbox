@@ -5,6 +5,7 @@ package nats
 
 import (
 	"context"
+	"errors"
 
 	"github.com/Ali127Dev/xoutbox"
 	natsgo "github.com/nats-io/nats.go"
@@ -29,7 +30,11 @@ func WithSubjectPrefix(prefix string) Option { return func(p *Publisher) { p.pre
 // WithDefaultSubject is used when Event.Topic is empty.
 func WithDefaultSubject(s string) Option { return func(p *Publisher) { p.fallback = s } }
 
+// New creates a publisher on js. It panics if js is nil.
 func New(js jetstream.JetStream, opts ...Option) *Publisher {
+	if js == nil {
+		panic("xoutbox/nats: nil JetStream")
+	}
 	p := &Publisher{js: js}
 	for _, o := range opts {
 		o(p)
@@ -44,7 +49,7 @@ func (p *Publisher) msg(e xoutbox.Event) (*natsgo.Msg, error) {
 	}
 	m := natsgo.NewMsg(p.prefix + subject)
 	m.Data = e.Payload
-	for k, v := range xoutbox.Meta(e) {
+	for k, v := range xoutbox.MessageHeaders(e) {
 		m.Header.Set(k, v)
 	}
 	return m, nil
@@ -56,7 +61,7 @@ func (p *Publisher) Publish(ctx context.Context, e xoutbox.Event) error {
 		return err
 	}
 	_, err = p.js.PublishMsg(ctx, m, jetstream.WithMsgID(e.ID))
-	return err
+	return classify(err)
 }
 
 // PublishBatch pipelines all messages with async publishing and waits for every ack.
@@ -68,7 +73,7 @@ func (p *Publisher) PublishBatch(ctx context.Context, events []xoutbox.Event) []
 		if err == nil {
 			futures[i], err = p.js.PublishMsgAsync(m, jetstream.WithMsgID(e.ID))
 		}
-		errs[i] = err
+		errs[i] = classify(err)
 	}
 	for i, f := range futures {
 		if f == nil {
@@ -77,10 +82,19 @@ func (p *Publisher) PublishBatch(ctx context.Context, events []xoutbox.Event) []
 		select {
 		case <-f.Ok():
 		case err := <-f.Err():
-			errs[i] = err
+			errs[i] = classify(err)
 		case <-ctx.Done():
 			errs[i] = ctx.Err()
 		}
 	}
 	return errs
+}
+
+// classify marks errors that retrying cannot fix as permanent.
+func classify(err error) error {
+	if errors.Is(err, natsgo.ErrMaxPayload) || errors.Is(err, natsgo.ErrBadSubject) ||
+		errors.Is(err, jetstream.ErrInvalidSubject) {
+		return xoutbox.Permanent(err)
+	}
+	return err
 }

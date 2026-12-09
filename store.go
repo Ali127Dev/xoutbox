@@ -24,8 +24,8 @@ type Failure struct {
 	ID       string
 	Attempts int           // attempt counter to persist
 	Delay    time.Duration // time until the event becomes claimable again
-	Err      string
-	Dead     bool // move to dead-letter state instead of retrying
+	Error    string        // last error message, stored for operators
+	Dead     bool          // move to the dead-letter state instead of retrying
 }
 
 // Cleaner is implemented by stores that support housekeeping. Cleanup dead-letters
@@ -37,9 +37,12 @@ type Cleaner interface {
 
 // Stats is a snapshot of the outbox backlog.
 type Stats struct {
-	Pending       int64
-	Processing    int64
-	Dead          int64
+	Pending    int64 // waiting for delivery, including delayed and backing-off events
+	Processing int64 // currently leased to a worker
+	Dead       int64 // dead-lettered, waiting for Requeue
+	// OldestPending is how long the oldest *due* pending event has been waiting
+	// since it became available — the delivery lag to alert on. Events scheduled
+	// in the future do not count. Zero when nothing is due.
 	OldestPending time.Duration
 }
 
@@ -47,4 +50,21 @@ type Stats struct {
 // transaction so the event is committed atomically with your data.
 type Execer interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+// ExecFunc adapts any "execute a statement" function to Execer, so stores can
+// write through drivers that are not database/sql — for example a native pgx
+// transaction:
+//
+//	store.Insert(ctx, xoutbox.ExecFunc(func(ctx context.Context, q string, args ...any) (sql.Result, error) {
+//	    _, err := pgxTx.Exec(ctx, q, args...)
+//	    return nil, err
+//	}), events...)
+//
+// The sql.Result may be nil: stores never read it from Insert.
+type ExecFunc func(ctx context.Context, query string, args ...any) (sql.Result, error)
+
+// ExecContext calls f.
+func (f ExecFunc) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	return f(ctx, query, args...)
 }
